@@ -1,0 +1,57 @@
+# Caddy: automatic HTTPS (Let's Encrypt) in front of the Algotra backend.
+# Install Caddy, copy this to /etc/caddy/Caddyfile, replace the domains, then
+#   sudo systemctl reload caddy
+#
+# Pick ONE option and delete the other.
+
+# ── Option A (simplest, recommended): Caddy serves the whole site ─────
+# Frontend from `npm run build` + API on one origin. Set FORWARDED_HOPS=1.
+algotra.YOUR-DOMAIN.com {
+	encode zstd gzip
+
+	handle /api/* {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy 127.0.0.1:8000 {
+			transport http {
+				response_header_timeout 120s
+			}
+		}
+	}
+
+	handle {
+		root * /srv/algotra/frontend/dist
+		try_files {path} /index.html
+		file_server
+	}
+
+	header {
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
+}
+
+# ── Option B: frontend on Vercel, API here ───────────────────────────
+# Vercel rewrites /api/* to this host (see frontend/vercel.json).
+# Set FORWARDED_HOPS=2 (Vercel → Caddy → uvicorn).
+api.YOUR-DOMAIN.com {
+	request_body {
+		max_size 1MB
+	}
+	@notapi not path /api/*
+	respond @notapi 404
+	reverse_proxy 127.0.0.1:8000 {
+		transport http {
+			response_header_timeout 120s
+		}
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+}

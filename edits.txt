@@ -1,0 +1,974 @@
+Algotra — Formulas & Scoring Reference
+
+
+Every formula, factor, threshold, and cost model used in the project, with the
+source file for each. Two scoring worlds run in parallel:
+
+
+- **Indian equities** (NSE + BSE): the **Final** score (default) and a simpler **Momentum** score.
+- **Global (US)**: a **technical-only** score (no fundamentals available).
+
+
+> ⚠️ Honest caveat baked into the whole project: a high score means "strong on
+> these factors *relative to peers, right now*" — **not** a prediction. Backtesting
+> showed no ruleset here reliably beats buy-and-hold after realistic costs. Treat
+> everything below as a research/ranking signal.
+
+
+---
+
+
+## 1. Technical indicators
+`backend/app/services/hybrid.py`
+
+
+**EMA (exponential moving average), span *N*:**
+```
+α = 2 / (N + 1)
+EMA[0] = x[0]
+EMA[i] = α·x[i] + (1 − α)·EMA[i−1]
+```
+
+
+**RSI (Wilder, 14):**
+```
+avgUp, avgDn = Wilder-smoothed averages of up/down closes
+RS  = avgUp / avgDn
+RSI = 100 − 100 / (1 + RS)
+```
+
+
+**ATR (Wilder, 14):**
+```
+TR  = max( Hₜ−Lₜ ,  |Hₜ−Cₜ₋₁| ,  |Lₜ−Cₜ₋₁| )
+ATR = Wilder-smoothed mean of TR
+atr_pct = ATR / price
+```
+
+
+**ADX (14):**
+```
++DM, −DM  from directional highs/lows
++DI = 100·smooth(+DM)/smooth(TR) ,  −DI = 100·smooth(−DM)/smooth(TR)
+DX  = 100·|+DI − −DI| / (+DI + −DI)
+ADX = mean(DX)  over the trailing window
+```
+
+
+**Beta (vs benchmark):** OLS slope of the stock's daily returns against the
+benchmark's over the trailing ~250 sessions (NIFTY for India, S&P 500 for US):
+```
+β = Cov(rₛ, r_bench) / Var(r_bench)
+```
+
+
+---
+
+
+## 2. Technical factors (boolean/derived inputs)
+`hybrid.py :: technical_factors` — needs ≥210 daily bars.
+
+
+| Factor | Definition |
+|---|---|
+| `above_stack` | `price > EMA50 > EMA200` (uptrend stack) |
+| `ema50_rising` | `EMA50[today] > EMA50[6 bars ago]` |
+| `near_high` | `price ≥ 0.95 × (252-day high)` |
+| `vol_spike` | `volume[today] > 2 × mean(volume, 20d)` |
+| `breakout` | `price ≥ max(close over prior 60 bars)` |
+| `atr_pct` | `ATR14 / price` |
+| `ret6m` | `price / close[126 bars ago] − 1` |
+| `below_ema50` | `price < EMA50` (exit trigger) |
+
+
+**RS-rank** (relative strength): cross-sectional percentile (0–100) of each
+stock's `ret6m` across the scored universe.
+
+
+---
+
+
+## 3. Final score — the unified model (default)
+`hybrid.py :: score_stock` · 100 points, **un-normalized** (a missing factor
+earns 0, so reaching buy-grade needs the data present *and* strong).
+
+
+```
+FINAL = Trend(20) + Momentum(15) + Quality(15) + Ownership(15)
+     + Value(10) + Growth(10) + Risk(10) + RS-rank(5)
+```
+
+
+**Trend — 20** (Seykota: ride established uptrends)
+```
++7  above_stack (price > EMA50 > EMA200)
++5  EMA50 rising
++4  ADX > 25
++4  RS-rank ≥ 80
+```
+
+
+**Momentum — 15** (O'Neil / Darvas: buy strength near highs on volume)
+```
++5  near 52-week high
++4  volume spike
++3  breakout
++3  RSI in 60–75
+```
+
+
+**RS-rank — 5** (Simons: cross-sectional statistical rank)
+```
+5 × RS-rank / 100
+```
+
+
+**Risk — 10** (Dalio: prefer calm, low-beta names)
+```
++6  beta < 1.2
++4  atr_pct < 0.04
+```
+
+
+**Quality — 15** (Buffett: profitability, low leverage, growing earnings)
+```
++8  ROE > 20     (or +4 if ROE > 12)
++4  D/E < 0.5
++3  profit_growth > 0
+```
+
+
+**Value — 10** (Greenblatt magic-formula + the P/E gate)
+```
++4  0 < P/E ≤ 15
++3  ROCE > 20
++3  PEG < 1.5          where PEG = P/E ÷ profit_growth
+```
+
+
+**Growth — 10** (Lynch: sales & earnings growth, reasonable PEG)
+```
++4  sales_growth > 15%
++3  profit_growth > 20%
++3  PEG < 1.5
+
+
+**Ownership — 15** (your ownership screens, unified)
+```
++4  pledge == 0
++4  FII ≥ 10  OR  DII ≥ 10
++7  promoter ≥ 50  OR  (FII + DII) ≥ 25
+```
+
+
+---
+
+
+## 4. Momentum score — the simpler model
+`backend/app/services/scoring.py` · cross-sectional z-scores, centered at 100.
+
+
+**Factors** (`_factors`), from daily closes:
+```
+momentum = mean( ret(21d), ret(63d), ret(126d) )          # blended 1m/3m/6m
+trend    = mean( close/SMA50 − 1 , close/SMA200 − 1 )
+quality  = mean(daily ret) / std(daily ret)  over ~64d    # Sharpe-like
+growth   = mean(available 3yr sales & profit growth)       # from fundamentals
+```
+
+
+**Composite & score** (z = cross-sectional z-score over the universe):
+```
+composite = 0.35·z(momentum) + 0.20·z(trend) + 0.15·z(quality) + 0.30·z(growth)
+score     = 100 + 15 · composite
+```
+`+15` bonus added if the stock is ★ Recommended (see §6).
+
+
+---
+
+
+## 5. Analyst rating bands
+`scoring.py :: rating(score, mode)` — same words, different cutoffs per model.
+
+
+| Rating | Final score | Momentum score |
+|---|---|---|
+| **Strong Buy** | ≥ 78 | ≥ 125 |
+| **Buy** | 64 – 78 | 110 – 125 |
+| **Hold** | 52 – 64 | 100 – 110 |
+| **Neutral** | 40 – 52 | 88 – 100 |
+| **Avoid** | < 40 | < 88 |
+
+
+---
+
+
+## 6. ★ Recommended flag
+`hybrid.py` / `scoring.py` — institutionally-backed, no red flags:
+```
+recommended = (promoter < 40)  AND  (FII + DII ≥ 25)  AND  (pledge == 0)
+```
+Unknown pledge (None) → **not** recommended (strict).
+
+
+---
+
+
+## 7. Quality screen — the one that survived backtesting
+`scoring.py :: is_quality` · the Scanner's "★ Quality only" filter.
+```
+quality = (ROE ≥ 15)  AND  (pledge == 0)
+         AND ( (FII + DII ≥ 10)  OR  (promoter ≥ 50) )
+```
+Missing data fails (strict). In walk-forward tests this was the **only** screen
+that beat NIFTY out-of-sample — but partly on hindsight fundamentals, so treat
+as a best-justified watchlist, not a guarantee.
+
+
+---
+
+
+## 8. Named strategies A / B / C
+`scoring.py :: passes_strategy` — hard fundamental screens.
+```
+A  Balanced       : FII ≥ 10  AND  DII ≥ 10  AND  promoter ≥ 50  AND  0 < P/E ≤ 15
+B  High promoter  : promoter ≥ 70  AND  0 < P/E ≤ 15
+C  High institnl. : FII ≥ 30  AND  DII ≥ 20  AND  0 < P/E ≤ 15
+```
+(Strategy A's "executable order book" condition has no data source — verify manually.)
+
+
+---
+
+
+## 9. Global (US) score — technical only
+`backend/app/services/global_scanner.py :: _score` · normalized 0–100 (no
+fundamentals exist for US), S&P 500 as the market-regime benchmark.
+
+
+```
+GLOBAL = Trend(40) + Momentum(30) + RS-rank(15) + Risk(15)
+
+
+Trend 40:    +15 above_stack   +10 EMA50 rising   +8 ADX>25   +7 RS-rank≥80
+Momentum 30: +10 near_high     +8 vol_spike       +6 breakout +6 RSI 60–75
+RS-rank 15:  15 × RS-rank/100
+Risk 15:     +9 beta<1.2       +6 atr_pct<0.04
+```
+Ratings reuse the Final-score bands (§5).
+
+
+---
+
+
+
+
+
+
+## 10. Paper entry/exit engine
+`backend/app/services/autopaper.py` — trades the Final score, fully simulated.
+
+
+**Entry gate (market regime):** new buys blocked when **NIFTY < its 200-EMA**
+(`hybrid.market_ok()`); overridable per-trade.
+
+
+**Exit ladder** — auto-sell if **any** fires:
+```
+1. Stop-loss     : return ≤ −8%              (STOP_LOSS = −0.08)
+2. Trend break   : price < EMA50  OR  ADX < 20   (EXIT_ADX = 20)
+3. Score decay   : Final score < 50          (EXIT_SCORE = 50)
+```
+After an exit, the engine suggests the top buy-grade replacement.
+
+
+---
+
+
+## 11. Holdings averaging-down engine (martingale — high risk)
+`backend/app/services/holdings.py` — on **real** demat holdings, alert + confirm each.
+```
+At −50% from average buy price → recommend adding 50% of invested amount
+At −80% from average buy price → recommend adding 30% of invested amount
+
+
+add_qty = floor( add_frac × invested / LTP )
+```
+Each tranche fires at most **once per down-leg**; both re-arm only when the
+position returns to profit. No cash → blocked (shows the shortfall).
+
+
+---
+
+
+## 12. Backtest cost model (realistic Indian delivery stack)
+`backend/app/strategy/costs.py` — charged on every simulated round-trip.
+
+
+```
+brokerage    = min(₹20, 0.10% × order_value)     per order (buy + sell)
+STT          = 0.10% × (buy_value + sell_value)
+exchange txn = 0.00297% × turnover
+SEBI fee     = 0.0001% × turnover
+stamp duty   = 0.015% × buy_value                (buy side only)
+GST          = 18% × (brokerage + exch_txn + SEBI)
+DP charge    = ₹15 per sell
+```
+
+
+**Price-tiered slippage** (`strategy/backtest.py :: _slip_for`) — cheap = illiquid = worse fills:
+```
+price ≥ ₹500 → 15 bps      ₹100–200 → 60 bps      < ₹20 → 250 bps
+₹200–500     → 35 bps      ₹20–100  → 120 bps
+```
+
+
+---
+
+
+## 13. Event-driven ruleset backtest
+`backend/scripts/backtest_final.py` — the honest walk-forward test.
+
+
+- **Entry universe:** `above_stack` AND `ret6m > 0` AND 20-day median ₹ turnover ≥ floor (default ₹1 cr).
+- **Rank:** technical core (trend + near-high + RS-rank), cross-sectional.
+- **Market gate:** only buy when NIFTY > 200-EMA.
+- **Exit:** stop-loss −8%, or trailing-stop from peak, or trend break (price < EMA50).
+- **Fills:** next trading day's **open** (no same-close look-ahead).
+- **Metrics:** CAGR, max drawdown, in-sample vs **out-of-sample** split, per-year returns, vs NIFTY buy-&-hold.
+
+
+**Known limitations:** survivorship bias (only currently-listed stocks in the
+cache); fundamentals are a *current* snapshot, not point-in-time, so the
+fundamental half can't be honestly backtested.
+
+
+---
+
+
+### Data sources
+- **yfinance** — 12-yr daily OHLCV cache (NSE `.NS`, BSE `token.BO`, US bare ticker), and company profile/market cap.
+- **Angel One SmartAPI** — live LTP, real holdings, order placement.
+- **Screener.in** — fundamentals (P/E, ROE, ROCE, promoter/FII/DII/public/others, growth, pledge). India only.
+
+
+
+
+To add:
+Metabase
+AI agent
+Agent should include - News, Crude Oil contents and others
+
+
+
+
+
+
+
+
+
+
+
+Yes. Below is the clean additive version. I have deliberately removed anything already present in your Algotra model—EMA/RSI/ADX, technical trend, breakout, volume spike, RS-rank, beta/ATR risk, fundamentals, ownership, existing momentum, market gate and existing exit rules.
+You can add this after your current Section 13.
+Algotra — New Intelligence & Entry Layer
+Add-on to Existing Formulas — No Duplication
+The existing Algotra scoring engines remain unchanged.
+The purpose of this new layer is to solve two gaps:
+1. Detect important information before it becomes conventional financial news.
+2. Prevent Algotra from recommending a stock only after its price has already run up.
+The new layer contains 7 new scores only:
+1. NIS  = News Intelligence Score
+2. RCS  = Rumour Confidence Score
+3. SIS  = Social Intelligence Score
+4. CIS  = Commodity Impact Score
+5. EPS  = Entry Price Score
+6. ACP  = Anti-Chase Penalty
+7. EOS  = Early Opportunity Score
+
+14. News Intelligence Score — NIS
+Objective
+Detect original and potentially price-sensitive information from:
+US
+UK
+Singapore
+China
+without depending primarily on conventional financial-news channels.
+Sources
+United States
+SEC filings
+Company IR / press releases
+FDA
+FTC / DOJ
+Government contracts
+Patent/regulatory databases
+X
+Reddit
+Stocktwits
+Specialist industry sources
+United Kingdom
+RNS
+LSE announcements
+FCA
+Companies House
+Company IR
+ADVFN
+LSE Share Chat
+X
+Singapore
+SGX announcements
+MAS
+Company IR
+InvestingNote
+Investor communities
+X
+China
+SSE
+SZSE
+CNINFO
+CSRC
+Company announcements
+Xueqiu
+Eastmoney Guba
+Weibo
+WeChat public accounts
+
+NIS Formula
+Each detected event receives:
+SC = Source Credibility
+EM = Event Materiality
+NV = Novelty
+IC = Independent Confirmation
+ER = Information Earliness
+Then:
+\[ \boxed{ NIS = 0.30SC+ 0.30EM+ 0.15NV+ 0.15IC+ 0.10ER } \]
+All components normalized 0–100.
+Source Credibility — SC
+Official regulatory/exchange filing      100
+Company announcement                      95
+Government/regulatory source              95
+Direct company executive                  90
+Proven specialist source                  80
+Historically reliable X source            70
+Industry expert                           60
+Investor community                        35
+Anonymous source                          15
+
+15. Event Materiality — EM
+The system needs to understand whether information can materially change the company's value.
+Positive
+Takeover / acquisition              +100
+Major regulatory/FDA approval        +95
+Major government contract            +90
+Strategic investment                 +90
+Major customer/order                 +85
+Large earnings surprise              +85
+Guidance upgrade                     +80
+Major insider purchase               +75
+Buyback                              +75
+Major partnership                    +70
+Patent/licensing development         +65
+Product launch                       +40
+Routine announcement                 +10
+Negative
+Fraud/regulatory action             -100
+Bankruptcy/default                  -100
+Major contract/customer loss         -90
+Major dilution                       -85
+Guidance cut                         -80
+Accounting concern                   -80
+Large insider disposal               -70
+Unexpected senior resignation        -60
+Store direction separately:
+event_direction = BULLISH / BEARISH / NEUTRAL
+Therefore Algotra should maintain:
+NIS_BULL
+NIS_BEAR
+and:
+\[ NetNews=NIS_{BULL}-NIS_{BEAR} \]
+16. News Novelty — NV
+One original story repeated 100 times must not become 100 independent news events.
+Compare every new event with recent events.
+Conceptually:
+\[ NV=100(1-MaxSimilarity) \]
+Example:
+Original information       NV = 100
+Independent development    NV = 80
+Additional detail          NV = 50
+Rewritten article          NV = 15
+Exact repost               NV = 0
+If semantic similarity exceeds approximately:
+0.88
+classify it as a probable duplicate.
+
+17. Original Source Detection
+For every event cluster store:
+first_seen_timestamp
+first_source
+first_platform
+first_independent_confirmation
+official_confirmation_timestamp
+Then calculate:
+\[ Earliness = 100e^{-\lambda \Delta t} \]
+where:
+Δt = time after earliest credible source
+This means Algotra learns who actually broke the information first, rather than rewarding whoever made it viral.
+
+18. Rumour Confidence Score — RCS
+Rumours should be captured—but never treated as confirmed facts.
+Use:
+\[ \boxed{ RCS= 0.25SC+ 0.25IC+ 0.20HA+ 0.15MP+ 0.15PL } \]
+Where:
+SC = source credibility
+IC = independent confirmation
+HA = historical accuracy of source
+MP = market-price confirmation
+PL = plausibility
+Classification
+RCS
+Algotra label
+85–100
+🔥 Very High Confidence Rumour
+70–84
+🟢 Credible Rumour
+55–69
+🟡 Developing
+40–54
+🟠 Weak
+<40
+⚪ Noise
+
+A story remains:
+RUMOUR
+until primary-source confirmation appears.
+
+19. Independent Confirmation — IC
+Do not count:
+Original post
++ 100 retweets
+= 101 sources
+Instead construct a source-propagation cluster.
+Example:
+Account A ── original
+     ↓
+Account B ── repost
+     ↓
+Website C ── quotes A
+     ↓
+Account D ── quotes Website C
+This represents essentially:
+1 information origin
+Independent confirmations should require separate origins.
+Score:
+1 credible origin               30
+2 independent origins           60
+3 independent origins           80
+4+ independent origins         100
+
+20. Source Historical Accuracy — HA
+This is how Algotra finds good X/Twitter influencers automatically.
+Do not rank primarily by follower count.
+For every source/account calculate:
+\[ Accuracy= \frac{ConfirmedMaterialClaims} {TotalMaterialClaims} \]
+Then:
+\[ HA= 0.40Accuracy+ 0.25Earliness+ 0.20Consistency+ 0.15Originality \]
+Normalize 0–100.
+Example:
+Account A
+Accuracy       91
+Earliness      88
+Consistency    83
+Originality    92
+
+HA ≈ 89
+Account A becomes a high-priority source.
+
+21. Social Intelligence Score — SIS
+This is separate from your existing stock-volume momentum.
+We're measuring information momentum, not trading volume.
+Track:
+X
+Reddit
+Stocktwits
+ADVFN
+LSE Share Chat
+InvestingNote
+Xueqiu
+Eastmoney
+Weibo
+other approved communities
+Formula:
+\[ \boxed{ SIS= 0.35MV+ 0.25MA+ 0.20CP+ 0.20SQ } \]
+Where:
+MV = Mention Velocity
+MA = Mention Acceleration
+CP = Cross-Platform confirmation
+SQ = Source Quality
+
+22. Mention Velocity — MV
+Compare current discussion with the stock's own normal discussion level:
+\[ Velocity= \frac{Mentions_{30m}} {MedianMentions_{30m,20d}} \]
+Scoring:
+>=15x       100
+10–15x       90
+5–10x        75
+3–5x         60
+2–3x         40
+<2x          15
+This means 500 mentions for Apple isn't necessarily unusual, while 500 mentions for a normally ignored small-cap could be extremely significant.
+
+23. Mention Acceleration — MA
+Calculate whether attention itself is accelerating:
+\[ MA_{raw}= \frac{Velocity_t} {Velocity_{t-30m}} \]
+Example:
+09:30     1.5x
+10:00     3.0x
+10:30     7.5x
+11:00    14.0x
+This deserves a high score because attention is rapidly accelerating.
+
+24. Cross-Platform Confirmation — CP
+Independent attention appearing simultaneously across platforms gets additional credibility.
+1 platform          20
+2 platforms         50
+3 platforms         75
+4+ platforms       100
+But duplicate/reposted content doesn't qualify.
+
+25. Commodity Intelligence Score — CIS
+Track:
+Crude Oil
+Gold
+Silver
+Copper
+Aluminium
+This engine should answer:
+Is the commodity movement helping or hurting this particular company?
+First calculate:
+\[ CommodityShock_j= \frac{Return_{5d,j}} {ATR_{20,j}} \]
+Then maintain company-level exposure coefficients:
+\[ Exposure_{stock,j}\in[-1,+1] \]
+Examples:
+Oil producer
+Crude = +0.90
+
+Airline
+Crude = -0.80
+
+Copper miner
+Copper = +0.90
+
+Cable manufacturer
+Copper = -0.60
+
+Gold miner
+Gold = +0.90
+
+Aluminium producer
+Aluminium = +0.85
+Then:
+\[ RawCIS= \sum_j CommodityShock_j\times Exposure_{stock,j} \]
+Normalize to:
+-100 to +100
+
+26. Commodity Pass-Through Adjustment
+A company may be able to pass commodity inflation to customers.
+Create:
+\[ PT\in[0,1] \]
+Strong pricing power       0.90
+Good                       0.70
+Moderate                   0.50
+Weak                       0.25
+None                       0.00
+For input commodities:
+\[ AdjustedImpact= RawInputImpact\times(1-PT) \]
+Therefore two cable manufacturers should not automatically receive the same negative score when copper rises.
+
+27. Entry Price Score — EPS
+This is the main solution to your buying-too-high problem.
+It does not repeat your existing technical score.
+It asks:
+Given that Algotra already likes this stock, is the current price attractive relative to the stock's own trend and volatility?
+Use only:
+AE = ATR Extension
+PD = Price Dislocation
+SC = Support Confluence
+VR = Valuation/Price Reasonableness
+RR = Forward Risk/Reward
+Formula:
+\[ \boxed{ EPS= 0.30AE+ 0.20PD+ 0.20SC+ 0.15VR+ 0.15RR } \]
+28. ATR Extension — AE
+Your existing system calculates ATR.
+Reuse that value. Do not calculate another ATR indicator.
+Calculate only the new derived measure:
+\[ Extension= \frac{Price-EMA20}{ATR14} \]
+Again, EMA20/ATR come from your existing technical engine.
+Entry score:
+0–0.5 ATR         100
+0.5–1.0            90
+1.0–1.5            75
+1.5–2.0            55
+2.0–2.5            30
+2.5–3.0            15
+>3.0                 0
+This answers:
+How far has the stock already run?
+
+29. Price Dislocation — PD
+Measure the size of the recent move relative to normal volatility:
+\[ PD= \frac{Return_{5d}} {ATR\%} \]
+Example:
+Stock normally moves about 2% per ATR.
+If:
+5D return = +18%
+ATR%      = 2%
+then:
+\[ PD=9 \]
+That's a warning that the stock may already be overextended.
+
+30. Support Confluence — SC
+Reuse existing technical levels rather than recalculating trend.
+Candidate levels:
+Existing EMA20
+Existing EMA50
+Previous breakout level
+Anchored VWAP
+High-volume price zone
+Previous resistance turned support
+Score:
+3+ support references clustered     100
+2 clustered                           80
+1 meaningful support                 50
+No nearby support                    10
+
+31. Fair Entry / Buy Zone
+Do not give investors a single magical entry number.
+Calculate a central entry reference:
+\[ FER= 0.30EMA20+ 0.25EMA50+ 0.25AnchoredVWAP+ 0.20PriorBreakout \]
+Then:
+\[ BuyZoneLow=FER-0.5ATR \]\[ BuyZoneHigh=FER+0.5ATR \]
+Example:
+Current Price        $112
+Fair Entry Ref       $101
+ATR                   $4
+
+Preferred Buy Zone
+$99–$103
+Algotra should therefore say:
+Strong Stock — Wait for $99–$103
+rather than issuing another Buy at $112.
+
+32. Forward Risk/Reward — RR
+Once the entry zone is calculated:
+\[ Risk=Entry-InvalidationLevel \]\[ Reward=Target-Entry \]\[ RRR=\frac{Reward}{Risk} \]
+Score:
+RRR >= 3.0          100
+2.5–3.0              90
+2.0–2.5              75
+1.5–2.0              55
+1.0–1.5              30
+<1.0                  10
+This means even an excellent company can receive:
+WAIT
+when its current upside/downside is unattractive.
+
+33. Anti-Chase Penalty — ACP
+This is deliberately separate from your existing Risk score.
+Existing Risk asks about stock volatility/beta.
+ACP asks:
+Have we arrived too late?
+Use:
+Extension > 3 ATR                  +25
+5-day gain > 15%                   +15
+10-day gain > 25%                  +15
+Gap >10%                           +10
+Price > preferred buy zone >10%    +15
+Social activity >10x after rally   +10
+Cap:
+\[ ACP\le50 \]
+Higher ACP = worse entry.
+
+34. Hard Anti-FOMO Override
+I would make this a hard rule:
+DO_NOT_CHASE = (
+    extension > 3.0
+    or price > buy_zone_high * 1.10
+    or (
+        return_5d > 0.15
+        and social_velocity > 5
+    )
+)
+If true:
+ACTION = WAIT FOR BETTER ENTRY
+even when the existing Algotra score says:
+STRONG BUY
+That's intentional.
+
+35. Early Opportunity Score — EOS
+Now combine only the new information.
+\[ \boxed{ EOS= 0.30NIS+ 0.20SIS+ 0.15RCS+ 0.15EPS+ 0.10CIS+ 0.10IC -ACP } \]
+Normalize/clamp:
+\[ EOS=\max(0,\min(100,EOS)) \]
+This is not a replacement for your existing Final/Global score.
+It answers a different question:
+Is something important developing AND are we still early enough to enter?
+
+36. Early Opportunity Alert
+EARLY_OPPORTUNITY = (
+    EOS >= 75
+    and NIS >= 65
+    and EPS >= 65
+    and ACP < 20
+)
+Stronger version:
+HIGH_CONVICTION_EARLY = (
+    EOS >= 85
+    and NIS >= 75
+    and SIS >= 65
+    and EPS >= 75
+    and independent_sources >= 2
+    and ACP <= 10
+)
+
+37. Existing Score + New Score
+Don't merge everything immediately.
+For each stock show:
+EXISTING MODEL
+────────────────────────
+Final / Global Score        86
+Existing Rating             STRONG BUY
+
+
+NEW INTELLIGENCE LAYER
+────────────────────────
+News Intelligence           88
+Rumour Confidence           67
+Social Intelligence         79
+Commodity Impact           +42
+
+NEW ENTRY LAYER
+────────────────────────
+Entry Price Score           38
+Anti-Chase Penalty          30
+Early Opportunity Score     54
+Then Algotra interprets the combination.
+
+38. Final Decision Matrix
+Existing Algotra
+Entry Score
+New Intelligence
+Final Action
+Strong
+High
+Strong
+🔥 BUY NOW
+Strong
+High
+Neutral
+🟢 BUY
+Strong
+Medium
+Strong
+🟢 ACCUMULATE
+Strong
+Low
+Strong
+🟠 DON'T CHASE
+Strong
+Low
+Neutral
+🟡 WAIT FOR DIP
+Medium
+High
+Strong
+⚡ EARLY OPPORTUNITY
+Weak
+High
+Rumour only
+⚠️ SPECULATIVE WATCH
+Weak
+Low
+Any
+🔴 AVOID
+
+This separation is important.
+
+39. Algotra Final Output
+Instead of only:
+ABC
+Strong Buy
+Score: 88
+show:
+ABC                         $108.40
+
+EXISTING ALGO
+Stock Strength              88/100
+Rating                      STRONG BUY
+
+INTELLIGENCE
+News Intelligence           91/100
+Rumour Confidence           72/100
+Social Intelligence         86/100
+Commodity Impact            +18
+
+ENTRY
+Entry Price Score           41/100
+Anti-Chase Penalty          30
+
+Preferred Buy Zone          $96–$101
+Current vs Buy Zone         +7.3%
+Risk/Reward                 1.3x
+
+FINAL DECISION
+🟢 STRONG STOCK
+🟠 PRICE TOO HIGH
+⏳ WAIT FOR $96–$101
+Whereas another stock could show:
+XYZ                          $51.20
+
+Existing Score              76
+News Intelligence           84
+Social Intelligence         81
+Entry Price Score           89
+Anti-Chase Penalty           0
+Early Opportunity           86
+
+Preferred Buy Zone          $49–$52
+
+FINAL DECISION
+⚡ EARLY OPPORTUNITY
+🟢 CURRENTLY IN BUY ZONE
+The clean architecture
+Your original formulas remain responsible for:
+WHAT IS A GOOD STOCK?
+        ↓
+Existing Algotra
+The new formulas are responsible for:
+WHAT IS HAPPENING?
+        ↓
+NIS + RCS + SIS
+
+WHAT EXTERNAL FACTOR MATTERS?
+        ↓
+CIS
+
+IS IT TOO LATE?
+        ↓
+EPS + ACP
+
+IS THIS AN EARLY OPPORTUNITY?
+        ↓
+EOS
+
+WHAT SHOULD I DO?
+        ↓
+BUY NOW
+ACCUMULATE
+WAIT FOR DIP
+DON'T CHASE
+SPECULATIVE WATCH
+AVOID
+
+
+

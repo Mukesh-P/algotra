@@ -1,0 +1,529 @@
+===============================================================================
+                        ALGOTRA — HOW THE CODE WORKS
+        A guide to the architecture, the scoring logic, and every formula
+===============================================================================
+
+Audience: a developer or reviewer seeing this project for the first time. No prior
+knowledge of the codebase is assumed. You should be comfortable reading a formula,
+but everything specific to Algotra is explained here.
+
+-------------------------------------------------------------------------------
+WHAT ALGOTRA IS
+-------------------------------------------------------------------------------
+Algotra is a local stock-screening and analysis dashboard for Indian equities
+(NSE + BSE), with a secondary view for US stocks. It downloads years of daily
+price history and company fundamentals, turns them into a set of 0–100 "scores"
+that rank stocks by how strong they look right now, and shows the results in a
+web dashboard. It also has a fully simulated ("paper") trading engine, an
+entry/exit price helper, and a few optional research overlays (macro sector view,
+ace-investor holdings, live news).
+
+ONE IMPORTANT CAVEAT, STATED UP FRONT
+A high score means "this stock looks strong on these factors compared to its
+peers, at this moment." It is NOT a prediction that the stock will go up. The
+project has been backtested honestly, and no scoring rule here reliably beats
+simply buying and holding once realistic trading costs are included. Treat every
+number below as a research and risk-management aid, not as guaranteed profit.
+
+
+-------------------------------------------------------------------------------
+THE BIG PICTURE IN ONE PAGE
+-------------------------------------------------------------------------------
+1. A background job downloads daily price bars (Open/High/Low/Close/Volume) for
+   the whole universe and stores them in a local database. Company fundamentals
+   (P/E, return on equity, ownership, etc.) come from a separate source.
+
+2. Every few minutes, the same background job recomputes a "score" for every
+   stock and keeps the results in memory (a cache). It also refreshes the optional
+   overlays (macro view, news, etc.).
+
+3. When you open the dashboard, the web page asks the backend for the ranked list.
+   The backend does NOT recompute anything on the spot — it filters the cached,
+   already-scored list and returns it instantly.
+
+4. Two scoring systems run in parallel:
+     - the "Final" score (the default): a 0–100 all-factor model combining trend,
+       momentum, quality, ownership, value, growth and risk.
+     - the "Momentum" score: a simpler statistical model centred on 100.
+
+5. On top of the score, an entry/exit helper tells you a sensible buy price, a
+   target, and a stop-loss — so you are not told to "buy" a stock that has
+   already run up sharply.
+
+6. Optional overlays add context: a macro sector view (Tragent), which ace/
+   superstar investors hold the stock, and a live news-materiality signal.
+
+The rest of this document explains each of these in detail.
+
+
+===============================================================================
+                              TABLE OF CONTENTS
+===============================================================================
+  1. How to run it
+  2. System architecture (the two programs and the background job)
+  3. Where the data comes from
+  4. The scoring pipeline (how a request is served)
+  5. Technical indicators (the building blocks)
+  6. The Final score (the default model)
+  7. The Momentum score (the simpler model)
+  8. Ratings, the "Recommended" flag, quality and named strategies
+  9. PEG (price/earnings-to-growth)
+ 10. The entry & exit engine (where to buy and sell)
+ 11. The Pre-Breakout screen (the "coiled spring")
+ 12. The Global (US) score
+ 13. Tragent — the macro sector overlay
+ 14. Ace-investor holdings overlay
+ 15. News Intelligence (live news scoring)
+ 16. The paper-trading engine
+ 17. Holdings averaging-down helper
+ 18. The backtest cost model
+ 19. Caching and keeping data live (refresh schedule)
+ 20. The honest bottom line
+
+
+===============================================================================
+ 1. HOW TO RUN IT
+===============================================================================
+`make dev` starts both halves of the application:
+
+  - Backend  : a Python/FastAPI server on port 8000 (folder: backend/).
+               This holds all the data and does all the calculations.
+  - Frontend : a React/Vite web app on port 5173 (folder: frontend/).
+               This is just the user interface; it calls the backend at /api/...
+
+If the web page says "site unreachable" but the backend is running, the frontend
+dev server has stopped — restart it with `npm run dev` inside frontend/.
+
+Price data refreshes automatically: a scheduled OS job (scripts/daily_update.py)
+runs twice a day, and the running app also refreshes itself (see section 19).
+
+
+===============================================================================
+ 2. SYSTEM ARCHITECTURE
+===============================================================================
+There are two programs. The backend owns everything; the frontend only displays.
+
+THE BACKEND (backend/app/)
+  main.py            Starts the web server and ONE background thread.
+  config.py          Settings, read from a .env file (e.g. is paper-trading on).
+  database.py        The database connection (SQLite).
+  models.py          The database tables (stocks, price bars, fundamentals, etc.).
+  services/          All the logic lives here — one file per feature:
+                     scoring, hybrid (the Final score), tragent, prebreakout,
+                     news_intel, ace_investors, autopaper (paper trading), etc.
+  api/routes_*.py    The web endpoints the frontend calls.
+
+THE BACKGROUND JOB (runs every 3 minutes, inside the backend)
+  Each cycle it:
+    - recomputes the Final and Momentum scores for the whole universe and stores
+      them in memory,
+    - refreshes the Pre-Breakout list, the Tragent macro overlay, and the news
+      feed,
+    - once a day, downloads the latest price bars and re-scores.
+  Because results are pre-computed and cached, the dashboard responds instantly
+  and never does heavy work while you wait. (This is deliberate: computing scores
+  inside a web request is slow and was avoided by design.)
+
+THE FRONTEND (frontend/src/)
+  App.tsx            The tab bar: Scanner, Tragent, Pre-Breakout, Global,
+                     Universe, Holdings, Backtest, Live.
+  pages/*.tsx        One screen per tab.
+  types.ts           The shapes of the data the backend returns.
+
+
+===============================================================================
+ 3. WHERE THE DATA COMES FROM
+===============================================================================
+  yfinance          Free source of ~12 years of daily price history for the whole
+                    NSE+BSE universe (~4,350 stocks) plus US tickers, and basic
+                    company info. This is the backbone.
+  Angel One (broker) Live prices, your real holdings, and order placement. Only
+                    used when you turn on "Live" mode and are connected.
+  Screener.in       Company fundamentals (P/E, ROE, ROCE, ownership breakdown,
+                    growth, promoter share pledged). India only.
+  Finology Ticker   Which "ace" / superstar investors hold each stock (from the
+                    mandatory quarterly ownership disclosures). See section 14.
+  Google News       Live per-stock news headlines, for the news score. Section 15.
+  BSE announcements Official company filings feed (best-effort; see section 15).
+
+A note on stock symbols: the same company is written differently by each source
+(e.g. "RELIANCE-EQ" here vs "RELIANCE" on Finology). The code strips the trailing
+exchange suffix so they all match.
+
+
+===============================================================================
+ 4. THE SCORING PIPELINE (how one dashboard request is served)
+===============================================================================
+When the Scanner asks for the ranked list, the backend runs `compute_scores`:
+
+  Step 1 — Take the pre-computed, cached list of every scored stock (Final or
+           Momentum depending on which the user selected). This is refreshed by
+           the background job, so it is already up to date.
+  Step 2 — Apply the user's filters, one stock at a time:
+             * text search (finds a ticker regardless of other filters)
+             * price range, maximum P/E, minimum institutional ownership
+             * "Quality only" screen, or a named strategy (A/B/C)
+  Step 3 — If "Live" is on and the broker is connected, overlay real-time prices
+           on just the matching stocks.
+  Step 4 — Rank the results 1..N by score.
+  Step 5 — Apply the Tragent macro overlay (section 13) and attach the
+           ace-investor badge (section 14).
+  Step 6 — Return the list.
+
+TWO SCORING "SCALES" — do not confuse them:
+  - Final score : 0 to 100. The default. Also drives the paper-trading engine.
+  - Momentum score : centred on 100, where every 15 points is one standard
+    deviation. A simpler, statistics-based alternative.
+
+
+===============================================================================
+ 5. TECHNICAL INDICATORS (the building blocks)
+===============================================================================
+These standard indicators are computed from the daily price bars and feed the
+scores above.
+
+  EMA (Exponential Moving Average, span N): a smoothed average that weights recent
+       prices more heavily.
+         alpha = 2 / (N + 1)
+         EMA_today = alpha * price + (1 - alpha) * EMA_yesterday
+
+  RSI (Relative Strength Index, 14 days): momentum oscillator, 0–100. High = the
+       stock has been rising strongly of late.
+         RSI = 100 - 100 / (1 + averageGain/averageLoss)
+
+  ATR (Average True Range, 14 days): typical daily price movement — a measure of
+       volatility. "atr_pct" is ATR divided by price.
+
+  ADX (Average Directional Index, 14 days): how strong the current trend is,
+       regardless of direction. Above 25 = a real trend.
+
+  Beta: how much the stock moves relative to the market (NIFTY for India, S&P 500
+       for US), measured over ~250 days. Beta < 1 = calmer than the market.
+
+DERIVED FLAGS used by the scores (need at least 210 days of history):
+  above_stack   price is above both its 50-day and 200-day EMA (a clean uptrend)
+  ema50_rising  the 50-day average is trending up
+  near_high     price is within 5% of its 52-week high
+  breakout      price just made a new 60-day high
+  ret6m         6-month return
+  RS-rank       Relative Strength rank: the stock's 6-month return expressed as a
+                percentile (0–100) versus every other stock scored in the pass.
+
+
+===============================================================================
+ 6. THE FINAL SCORE (the default model)
+===============================================================================
+The Final score adds up to 100 points across eight factors. It is un-normalised:
+if the data for a factor is missing, that factor scores 0 — so reaching a high
+score requires both complete data and genuine strength.
+
+  FINAL = Trend(20) + Momentum(15) + Quality(15) + Ownership(15)
+        + Value(10) + Growth(10) + Risk(10) + Relative-Strength-rank(5)
+
+  Trend — 20 points (is it in a healthy uptrend?)
+     +7  price above both the 50- and 200-day averages
+     +5  the 50-day average is rising
+     +4  ADX above 25 (a strong trend)
+     +4  Relative-Strength rank in the top 20%
+
+  Momentum — 15 points (is it strong and being bought?)
+     +5  near its 52-week high
+     +4  an unusual spike in volume
+     +3  a fresh breakout to new highs
+     +3  RSI between 60 and 75 (strong but not overbought)
+
+  Quality — 15 points (is the business good? — Buffett style)
+     +8  Return on Equity above 20%   (or +4 if above 12%)
+     +4  Debt-to-Equity below 0.5
+     +3  profits are growing
+
+  Value — 10 points (is it reasonably priced? — Greenblatt style)
+     +4  P/E between 0 and 15
+     +3  Return on Capital Employed above 20%
+     +3  PEG below 1.5 (not overpaying for growth)
+
+  Growth — 10 points (is it growing? — Lynch style)
+     +4  sales growth above 15%
+     +3  profit growth above 20%
+     +3  PEG below 1.5
+
+  Risk — 10 points (is it calm? — Dalio style)
+     +6  Beta below 1.2
+     +4  low daily volatility (atr_pct below 4%)
+
+  Ownership — 15 points (who owns it, and are there red flags?)
+     +4  zero promoter shares pledged
+     +4  foreign OR domestic institutions hold at least 10%
+     +7  promoters hold at least 50%, OR institutions together hold at least 25%
+
+  Relative-Strength rank — 5 points: 5 × (RS-rank / 100).
+
+
+===============================================================================
+ 7. THE MOMENTUM SCORE (the simpler model)
+===============================================================================
+An alternative that ranks stocks statistically. For each stock it measures four
+things, converts each to a "z-score" (how far above/below the universe average it
+is), and blends them:
+
+  momentum  = average of the 1-, 3-, and 6-month returns
+  trend     = average of (price vs 50-day avg) and (price vs 200-day avg)
+  quality   = average daily return divided by its volatility (a Sharpe-like ratio)
+  growth    = average of available 3-year sales and profit growth
+
+  blend = 0.35*momentum + 0.20*trend + 0.15*quality + 0.30*growth   (all z-scores)
+  score = 100 + 15 * blend        (plus a +15 bonus if flagged "Recommended")
+
+
+===============================================================================
+ 8. RATINGS, "RECOMMENDED", QUALITY, AND STRATEGIES
+===============================================================================
+RATINGS — the same words, with different cut-offs for each score scale:
+
+                  Final score       Momentum score
+   Strong Buy       78 and up          125 and up
+   Buy              64 to 78           110 to 125
+   Hold             52 to 64           100 to 110
+   Neutral          40 to 52            88 to 100
+   Avoid            below 40           below 88
+
+"RECOMMENDED" flag (a star in the UI): promoters hold under 40%, institutions
+together hold at least 25%, and zero shares are pledged. (If the pledge figure is
+unknown, it is NOT marked recommended — the check is strict.)
+
+QUALITY SCREEN ("Quality only" filter): ROE at least 15%, zero pledge, and strong
+ownership (institutions >= 10% OR promoters >= 50%). In backtests this was the one
+screen that beat the index out-of-sample — though partly on hindsight data, so
+treat it as the best-justified watchlist rather than a guarantee.
+
+NAMED STRATEGIES (hard fundamental filters):
+   A  Balanced       : institutions strong, promoters >= 50%, P/E <= 15
+   B  High promoter  : promoters >= 70%, P/E <= 15
+   C  High instit.   : foreign >= 30%, domestic >= 20%, P/E <= 15
+
+
+===============================================================================
+ 9. PEG (Price/Earnings-to-Growth)
+===============================================================================
+PEG asks whether the price you pay is reasonable given how fast earnings grow. A
+PEG below ~1.5 is considered attractive.
+
+  Preferred (forward-looking, when analyst estimates are available):
+     PEG = next-year P/E  /  projected 2-year earnings growth (%)
+  Fallback (using data already in the system):
+     PEG = current P/E  /  past 3-year profit growth (%)
+
+The system currently uses the fallback everywhere, because no forward-estimate
+source is connected yet; the forward version turns on automatically once those
+estimates are supplied.
+
+
+===============================================================================
+10. THE ENTRY & EXIT ENGINE (where to buy and where to sell)
+===============================================================================
+A common complaint with momentum screens is that they flag a stock as a "buy"
+only after it has already jumped. This engine addresses that by suggesting a
+disciplined buy price anchored to the stock's trend, plus a target and a stop.
+It is risk management, NOT a prediction — a strong stock may never pull back into
+the suggested zone.
+
+  buy_price     Pay no more than this — about 3% above the 20-day average. Above
+                it, you are chasing.
+  ideal_buy     The 20-day average itself — the ideal pullback entry.
+  target_price  A take-profit level: the 52-week high, or 3 ATRs above the current
+                price, whichever is higher.
+  stop_price    A cut-your-losses level: just below the 50-day average, or 2 ATRs
+                below the price, whichever is lower.
+  Risk:Reward   (target - price) / (price - stop) — potential gain vs potential loss.
+  in_buy_zone   True if the current price is at or below buy_price.
+  anti_chase    True if the stock has run too far (more than 3 ATRs above the
+                20-day average, or more than 10% above buy_price).
+  buy_ready     True only if the stock is rated Buy/Strong Buy, is in the buy zone,
+                is in an uptrend, and is NOT in the anti-chase state.
+
+In the dashboard: each row shows a green tick (in the buy zone) or an amber
+triangle (extended); a "Buy-ready" filter shows only the good stocks at a fair
+entry; and the stock's detail popup shows the full Buy / Target / Stop / Risk:Reward.
+
+
+===============================================================================
+11. THE PRE-BREAKOUT SCREEN (the "coiled spring")
+===============================================================================
+This is a forward-looking screen that looks for stocks going quiet — volatility
+shrinking, volume drying up, price tightening just under a resistance level — on
+the theory that this sometimes precedes a breakout. Each stock gets a 0–100 score
+from three groups of factors:
+
+  - Volatility contraction (the range is narrowing)
+  - Volume drying up (recent volume below its recent average)
+  - Trend context (above the 200-day average, 50-day rising, near its high,
+    strong relative strength)
+
+A minimum liquidity filter (about ₹25 lakh of average daily turnover) removes
+frozen/illiquid stocks that would otherwise look artificially "contracted."
+Labels: Primed (80+), Coiling (66+), Building (50+), Flat.
+
+HONEST RESULT: when backtested, this signal did NOT work — "Primed" stocks rose
+5% within 10 days LESS often than a random liquid stock. So it is presented as
+"low-volatility consolidation context," not a buy signal. A separate breakout
+marker fires the moment such a stock actually breaks its recent high.
+
+
+===============================================================================
+12. THE GLOBAL (US) SCORE
+===============================================================================
+US stocks have no fundamentals source here, so they are scored on price/technical
+factors only, out of 100, using the S&P 500 as the market benchmark:
+
+   Global = Trend(40) + Momentum(30) + Relative-Strength(15) + Risk(15)
+
+It reuses the same rating bands as the Final score. This view is research-only —
+US stocks cannot be traded through the Indian broker.
+
+
+===============================================================================
+13. TRAGENT — THE MACRO SECTOR OVERLAY (optional)
+===============================================================================
+Tragent is a separate research engine (built as a companion project) that reads
+macro drivers — crude oil, gold, interest rates, the dollar, AI spending, etc. —
+and produces a stance for each market SECTOR ("tailwind" / "headwind"). Algotra
+can PULL that sector view and use it as a small extra factor. It is optional and
+off by default.
+
+How it is used safely:
+  - Algotra always pulls; Tragent can never push changes in.
+  - The pulled data is cached and saved to disk, so a restart doesn't lose it. If
+    Tragent is unreachable or returns bad data, Algotra simply scores as before.
+  - The macro "tilt" it can add to a stock's score is capped (at most 6 points on
+    the momentum scale) and is scaled down — or switched off entirely — if
+    Tragent's underlying data is stale, so week-old macro never moves live prices.
+  - By default it runs in "shadow" mode: it records what it WOULD do without
+    changing anything, so you can evaluate it first.
+
+Honest note: Tragent's own testing found its sector RANKING has no proven
+predictive power; the individual driver→sector relationships are sound, but the
+assembled ranking is unproven. It is context, not a signal.
+
+The "Tragent" dashboard tab shows the covered stocks ranked by Algotra's Final
+score, with the sector stance alongside, plus the two badges from sections 14–15.
+
+
+===============================================================================
+14. ACE-INVESTOR HOLDINGS OVERLAY
+===============================================================================
+This marks stocks held by well-known Indian "superstar" investors. The holdings
+are scraped from a public source (Finology Ticker), which republishes the
+mandatory quarterly ownership disclosures — so the data is real, never guessed. A
+stock a tracked investor owns gets a star / "ACE" badge, with a tooltip naming the
+investor(s).
+
+Because these investors mostly hold small- and mid-cap stocks, the badge appears
+on many stocks in the main Scanner but on very few of the large-caps in the
+Tragent view. The holdings are refreshed at most weekly (they barely change
+within a quarter).
+
+
+===============================================================================
+15. NEWS INTELLIGENCE (live news scoring)
+===============================================================================
+This produces a live "News Intelligence Score" (NIS) for a stock from recent
+headlines. It answers: is there fresh, important news, and is it good or bad?
+
+  - Source: Google News (last 7 days) per stock — works anywhere. An official BSE
+    filings feed is also wired in as a bonus, but BSE only serves data to
+    India-based servers, so it stays empty when run from elsewhere.
+  - Each headline is scored for MATERIALITY: strongly positive words (order win,
+    acquisition, buyback, approval, upgrade) score up; negative ones (fraud,
+    default, pledge, loss, downgrade, resignation) score down.
+  - RECENCY: older news is discounted heavily, so stale news fades to almost zero.
+    This is what keeps the signal "live" and never out of date.
+  - RELEVANCE: a headline only counts if it actually names the company (this filters
+    out generic "stocks to watch" roundups).
+  - The NIS (0–100) reflects the strongest recent, relevant, material headline,
+    and a BULLISH / BEARISH / NEUTRAL direction.
+
+Shown as a "News intelligence · live" panel in the stock's detail popup, with the
+score, direction, the material headlines and their age, and a timestamp.
+
+Honest note: this is a headline-materiality heuristic, not a validated predictor.
+A social-media / rumour version was considered but NOT built, because there is no
+dependable free data source for it.
+
+
+===============================================================================
+16. THE PAPER-TRADING ENGINE (fully simulated)
+===============================================================================
+A simulated portfolio that trades on the Final score. No real money is ever
+involved unless the separate live-trading gate is explicitly armed.
+
+  Entry rule: new buys are blocked when the market is weak (NIFTY below its
+              200-day average); this can be overridden per trade.
+  Exit rules (sell if ANY of these happen):
+     1. the position is down 8% (stop-loss)
+     2. the trend breaks (price below the 50-day average, or ADX below 20)
+     3. the Final score falls below 50 (the thesis has weakened)
+  After a sell, it suggests the best-rated replacement.
+
+Real orders (the "Live" tab) require a deliberate multi-step confirmation and
+built-in guardrails (per-order and per-day limits). Nothing trades on its own.
+
+
+===============================================================================
+17. HOLDINGS AVERAGING-DOWN HELPER (high risk)
+===============================================================================
+For your REAL holdings, this suggests buying more as a position falls — an
+averaging-down (martingale) approach, which is high risk and only ever alerts;
+it never buys automatically.
+
+   down 50% from your average price  -> suggest adding 50% of the amount invested
+   down 80% from your average price  -> suggest adding a further 30%
+
+Each step fires once per decline and re-arms only if the position returns to
+profit. It is blocked if there isn't enough cash.
+
+
+===============================================================================
+18. THE BACKTEST COST MODEL
+===============================================================================
+When strategies are backtested, every simulated trade is charged the real Indian
+cost stack so results aren't flattering: brokerage, securities transaction tax,
+exchange and regulator fees, stamp duty, GST, and a per-sale depository charge.
+On top of that, a slippage penalty is applied that is larger for cheaper (less
+liquid) stocks.
+
+The headline backtest finding: pure technical timing does not beat the index
+out-of-sample. Only the quality-gated universe did, and even that partly relies
+on hindsight (today's fundamentals applied to past dates). Backtests also carry
+survivorship bias (only currently-listed stocks are in the data).
+
+
+===============================================================================
+19. CACHING AND KEEPING DATA LIVE (refresh schedule)
+===============================================================================
+  Final & Momentum scores  recomputed every 3 minutes, cached ~5 minutes
+  Daily price bars          downloaded once a day (and on startup if stale)
+  Pre-Breakout list         refreshed ~every 10 minutes
+  Tragent macro overlay     pulled ~every 15 minutes, saved to disk
+  News (per stock)          fetched on demand, refreshed after ~10 minutes
+  News (market-wide feed)   refreshed ~every 5 minutes
+  Ace-investor holdings     refreshed at most weekly
+  Broker session            dropped on restart (needs reconnecting)
+
+Every external source is "fail-open": if it is slow, down, or returns nonsense,
+the app keeps working with the last good data (or none) and the core scores are
+unaffected.
+
+
+===============================================================================
+20. THE HONEST BOTTOM LINE
+===============================================================================
+Across every backtest — momentum, the Final score, the quality screen, the coil
+and breakout screens, and the Tragent ranking — nothing here reliably beats simply
+buying and holding once realistic costs are counted.
+
+Algotra is best understood as a research, screening and risk-management tool. Its
+scores tell you what looks strong relative to its peers right now, and the entry/
+exit engine tells you where a disciplined entry and exit would sit. They do not
+predict returns. Use it as a well-organised second opinion, not as a signal to
+follow blindly.
+===============================================================================

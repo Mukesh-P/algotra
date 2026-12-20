@@ -1,0 +1,36 @@
+# Secrets
+.env
+
+# Python
+backend/.venv/
+__pycache__/
+*.pyc
+*.db
+*.sqlite3
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# Auth: one-time first-account setup code
+backend/.auth_setup_code
+
+# Logs and runtime files (may contain IPs, symbols, error details)
+logs/
+backend/logs/
+frontend/logs/
+*.log
+*.db-wal
+*.db-shm
+*.bak
+backend/.env
+backend/.maintenance.lock
+
+# Runtime caches / local tooling
+backend/.tragent_overlay.json
+.mcp.json

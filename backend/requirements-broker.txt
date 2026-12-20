@@ -1,0 +1,13 @@
+# Angel One SmartAPI SDK + its (under-declared) transitive dependencies.
+# Installed separately: if any of this fails, the dashboard + scrip-master
+# features still work — only live broker login is disabled.
+#
+# smartapi-python ships incomplete dependency metadata, so we list the runtime
+# deps it actually imports (logzero, websocket-client, requests, six,
+# python-dateutil) explicitly.
+smartapi-python
+logzero
+websocket-client
+requests
+six
+python-dateutil

@@ -1,0 +1,25 @@
+# systemd unit: runs the backend as an unprivileged user, bound to localhost
+# only (Caddy is the only thing exposed). Copy to /etc/systemd/system/, then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now algotra
+[Unit]
+Description=Algotra backend
+After=network-online.target
+
+[Service]
+User=algotra
+WorkingDirectory=/srv/algotra/backend
+EnvironmentFile=/srv/algotra/.env
+# ONE worker: sign-in challenges and rate limits live in process memory, and
+# the background refresher must not run twice.
+ExecStart=/srv/algotra/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-server-header
+Restart=on-failure
+# Sandboxing
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/algotra/backend
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
