@@ -9,3 +9,8 @@ httpx>=0.27
 pyotp>=2.9
 numpy>=1.26
 segno>=1.6        # QR code for the 2FA authenticator setup (pure Python)
+# Market data + scraping (were installed locally but never listed)
+pandas>=2.2
+yfinance>=0.2.54   # pulls in curl_cffi
+beautifulsoup4>=4.12
+requests>=2.31
