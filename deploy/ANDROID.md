@@ -1,7 +1,9 @@
 # Running Algotra + Tragent 24/7 on a spare Android phone
 
-Tested target: Motorola Edge 60 Fusion, 8 GB RAM, Android 15. Any phone with
-**6 GB+ RAM** and Android 9+ should work.
+Written for a Motorola Edge 60 Fusion (8 GB RAM, Android 17), but not yet tested
+on it. Any phone with **6 GB+ RAM** and Android 9+ should work. On newer Android
+versions, some menu names below may differ slightly. Search Settings for the
+keyword if one is missing.
 
 How it fits together:
 - **Termux** runs **Ubuntu inside the phone** (`proot-distro`, no root needed).
