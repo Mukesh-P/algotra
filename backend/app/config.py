@@ -75,6 +75,10 @@ class Settings(BaseSettings):
     # client IP, and in total across all IPs, per 15-minute window.
     login_attempts_per_ip: int = 10
     login_attempts_global: int = 100
+    # Serve the built frontend (frontend/dist) from the backend itself, so one
+    # process on one port is the whole site — handy on a phone or small box
+    # without Caddy/nginx. Empty = off (Vite or Caddy serves it).
+    frontend_dist: str = ""
 
     @property
     def is_production(self) -> bool:

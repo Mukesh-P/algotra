@@ -142,6 +142,11 @@ _SECURITY_HEADERS = {
 }
 
 
+_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; "
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
+
 async def _security_headers(request: Request, call_next):
     resp = await call_next(request)
     for k, v in _SECURITY_HEADERS.items():
@@ -149,6 +154,9 @@ async def _security_headers(request: Request, call_next):
     if request.url.path.startswith("/api/"):
         # API responses carry personal/financial data: never cache them.
         resp.headers.setdefault("Cache-Control", "no-store")
+    else:
+        # The SPA itself (when FRONTEND_DIST is set): lock down what it may load.
+        resp.headers.setdefault("Content-Security-Policy", _CSP)
     if get_settings().auth_cookie_secure:
         resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return resp
@@ -220,7 +228,23 @@ def create_app() -> FastAPI:
     app.include_router(routes_global.router, prefix="/api")
     app.include_router(routes_data.router, prefix="/api")
     app.include_router(routes_prebreakout.router, prefix="/api")
+    _mount_frontend(app, s.frontend_dist)
     return app
+
+
+def _mount_frontend(app: FastAPI, dist: str) -> None:
+    """Optionally serve the built SPA at / (mounted last, so /api and /docs win)."""
+    if not dist:
+        return
+    from pathlib import Path
+
+    from fastapi.staticfiles import StaticFiles
+
+    root = Path(dist).expanduser().resolve()
+    if not (root / "index.html").is_file():
+        log.warning("FRONTEND_DIST=%s has no index.html — run `npm run build` first. Not serving it.", root)
+        return
+    app.mount("/", StaticFiles(directory=root, html=True), name="frontend")
 
 
 app = create_app()
