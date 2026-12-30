@@ -111,7 +111,7 @@ def setup(body: SetupIn, request: Request, response: Response, db: Session = Dep
 def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     _throttle(request)
     try:
-        u = auth.authenticate_password(db, body.username, body.password)
+        u = auth.authenticate_password(db, body.username, body.password, _ip(request))
     except auth.AuthError as e:
         _err(e)
     if u.totp_enabled:
@@ -127,7 +127,7 @@ def login_totp(body: TotpIn, request: Request, response: Response, db: Session =
     _throttle(request)
     try:
         u = auth.take_challenge_user(db, body.challenge)
-        kind = auth.verify_second_factor(db, u, body.code)
+        kind = auth.verify_second_factor(db, u, body.code, _ip(request))
     except auth.AuthError as e:
         if e.status == 429:
             auth.drop_challenge(body.challenge)

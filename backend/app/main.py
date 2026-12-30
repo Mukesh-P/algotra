@@ -139,6 +139,8 @@ _SECURITY_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "Cross-Origin-Opener-Policy": "same-origin",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    # Private app on a public URL: ask search engines not to index it.
+    "X-Robots-Tag": "noindex, nofollow",
 }
 
 

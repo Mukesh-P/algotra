@@ -44,8 +44,9 @@ def cookie_name() -> str:
     return f"__Host-{COOKIE}" if get_settings().auth_cookie_secure else COOKIE
 ISSUER = "Algotra"
 MIN_PASSWORD = 10
-MAX_FAILURES = 5
-LOCK_MINUTES = 15
+MAX_FAILURES = 5            # wrong password/code tries per (account, client IP) …
+LOCK_MINUTES = 15           # … before THAT IP is locked out of that account
+ACCOUNT_MAX_FAILURES = 25   # backstop: failures from ALL IPs before the whole account locks
 CHALLENGE_SECONDS = 300
 RECOVERY_CODES = 10
 
@@ -121,36 +122,71 @@ def create_user(db: Session, username: str, password: str) -> User:
     return u
 
 
-def _locked(u: User) -> bool:
-    return bool(u.locked_until and u.locked_until > datetime.utcnow())
+# Failures per (account, client IP), in memory. A bot hammering your username
+# only locks ITSELF out; you can still sign in from your own devices. The
+# account-wide lock (in the DB) is a backstop against many IPs at once.
+_IP_FAILS: dict[tuple[int, str], list[float]] = {}
 
 
-def _fail(db: Session, u: User) -> None:
+def _ip_fails(u: User, ip: str) -> list[float]:
+    cutoff = time.time() - LOCK_MINUTES * 60
+    key = (u.id, ip or "unknown")
+    hits = [t for t in _IP_FAILS.get(key, []) if t > cutoff]
+    _IP_FAILS[key] = hits
+    return hits
+
+
+def _locked(u: User, ip: str = "") -> bool:
+    if u.locked_until and u.locked_until > datetime.utcnow():
+        return True
+    with _HITS_LOCK:
+        return len(_ip_fails(u, ip)) >= MAX_FAILURES
+
+
+def _fail(db: Session, u: User, ip: str = "") -> None:
+    with _HITS_LOCK:
+        _ip_fails(u, ip).append(time.time())
+        if len(_IP_FAILS) > 10_000:
+            cutoff = time.time() - LOCK_MINUTES * 60
+            for k in [k for k, v in _IP_FAILS.items() if not v or v[-1] < cutoff]:
+                _IP_FAILS.pop(k, None)
     u.failed_logins = (u.failed_logins or 0) + 1
-    if u.failed_logins >= MAX_FAILURES:
+    if u.failed_logins >= ACCOUNT_MAX_FAILURES:
         u.locked_until = datetime.utcnow() + timedelta(minutes=LOCK_MINUTES)
         u.failed_logins = 0
     db.commit()
 
 
-def _locked_error(u: User) -> AuthError:
-    mins = max(1, int((u.locked_until - datetime.utcnow()).total_seconds() // 60) + 1)
+def _succeed(db: Session, u: User, ip: str = "") -> None:
+    with _HITS_LOCK:
+        _IP_FAILS.pop((u.id, ip or "unknown"), None)
+    u.failed_logins = 0
+    db.commit()
+
+
+def _locked_error(u: User, ip: str = "") -> AuthError:
+    if u.locked_until and u.locked_until > datetime.utcnow():
+        mins = max(1, int((u.locked_until - datetime.utcnow()).total_seconds() // 60) + 1)
+    else:
+        with _HITS_LOCK:
+            oldest = min(_ip_fails(u, ip) or [time.time()])
+        mins = max(1, int((oldest + LOCK_MINUTES * 60 - time.time()) // 60) + 1)
     return AuthError(f"Too many failed attempts — try again in {mins} min.", 429)
 
 
-def authenticate_password(db: Session, username: str, password: str) -> User:
+def authenticate_password(db: Session, username: str, password: str, ip: str = "") -> User:
     u = get_user(db, username)
     if u is None:
         verify_password(password, _DUMMY_HASH)   # same timing as a real check
         time.sleep(0.3)
         raise AuthError("Wrong username or password.", 401)
-    if _locked(u):
-        raise _locked_error(u)
+    if _locked(u, ip):
+        raise _locked_error(u, ip)
     if not verify_password(password, u.password_hash):
-        _fail(db, u)
+        _fail(db, u, ip)
         time.sleep(0.3)
-        if _locked(u):
-            raise _locked_error(u)
+        if _locked(u, ip):
+            raise _locked_error(u, ip)
         raise AuthError("Wrong username or password.", 401)
     return u
 
@@ -220,28 +256,26 @@ def _new_recovery_codes() -> list[str]:
             for _ in range(RECOVERY_CODES)]
 
 
-def verify_second_factor(db: Session, u: User, code: str) -> str:
+def verify_second_factor(db: Session, u: User, code: str, ip: str = "") -> str:
     """Accept a current TOTP code (each time step once) or an unused recovery
     code. Returns 'totp' or 'recovery'; raises AuthError and counts failures."""
-    if _locked(u):
-        raise _locked_error(u)
+    if _locked(u, ip):
+        raise _locked_error(u, ip)
     step = _totp_step_match(u.totp_secret or "", code) if u.totp_secret else None
     if step is not None and step > (u.totp_last_step or 0):
         u.totp_last_step = step
-        u.failed_logins = 0
-        db.commit()
+        _succeed(db, u, ip)
         return "totp"
     hashes = json.loads(u.recovery_codes or "[]")
     h = _hash_code(code)
     if h in hashes:
         hashes.remove(h)
         u.recovery_codes = json.dumps(hashes)
-        u.failed_logins = 0
-        db.commit()
+        _succeed(db, u, ip)
         return "recovery"
-    _fail(db, u)
-    if _locked(u):
-        raise _locked_error(u)
+    _fail(db, u, ip)
+    if _locked(u, ip):
+        raise _locked_error(u, ip)
     raise AuthError("That code didn't work — check the app and try the current code.", 401)
 
 

@@ -110,6 +110,38 @@ def main() -> None:
     check("locked even with right password",
           c.post("/api/auth/login", json={"username": "owner", "password": PW}, headers=H).status_code == 429)
 
+    # Lockout is per (account, IP): another IP can still sign in.
+    from app.database import SessionLocal as _SL
+    db = _SL()
+    u = auth.get_user(db, "owner")
+    auth._IP_FAILS.clear(); u.locked_until = None; u.failed_logins = 0; db.commit()
+    for _ in range(5):
+        try:
+            auth.authenticate_password(db, "owner", "wrong-password", ip="6.6.6.6")
+        except auth.AuthError:
+            pass
+    try:
+        auth.authenticate_password(db, "owner", "wrong-password", ip="6.6.6.6"); bot_locked = False
+    except auth.AuthError as e:
+        bot_locked = e.status == 429
+    check("attacker IP locked after 5 failures", bot_locked)
+    try:
+        check("owner on another IP not locked out", auth.authenticate_password(db, "owner", PW, ip="1.2.3.4").username == "owner")
+    except auth.AuthError:
+        check("owner on another IP not locked out", False)
+    auth._IP_FAILS.clear()
+    for i in range(auth.ACCOUNT_MAX_FAILURES):
+        try:
+            auth.authenticate_password(db, "owner", "wrong-password", ip=f"10.0.{i}.1")
+        except auth.AuthError:
+            pass
+    try:
+        auth.authenticate_password(db, "owner", PW, ip="1.2.3.4"); acct_locked = False
+    except auth.AuthError as e:
+        acct_locked = e.status == 429
+    check(f"account backstop locks after {auth.ACCOUNT_MAX_FAILURES} failures from many IPs", acct_locked)
+    db.close()
+
     c.cookies.set(auth.cookie_name(), "forged-token")
     check("forged cookie rejected", c.get("/api/scanner/scores").status_code == 401)
 
