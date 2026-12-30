@@ -1,0 +1,20 @@
+# Installed at /etc/systemd/system/algotra.service on the live server.
+[Unit]
+Description=Algotra backend + website
+After=network-online.target tragent.service
+Wants=network-online.target
+[Service]
+User=algotra
+WorkingDirectory=/srv/algotra/app/backend
+EnvironmentFile=/srv/algotra/app/.env
+ExecStart=/srv/algotra/app/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-server-header
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/algotra
+UMask=0077
+Restart=on-failure
+RestartSec=10
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+# Installed at /etc/systemd/system/algotra-backup.service on the live server.
+[Unit]
+Description=Algotra nightly off-site backup (Hugging Face, private)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=algotra
+Environment=DATA_DIR=/srv/algotra/data
+Environment=BACKUP_REPO=YOUR_HF_USERNAME/algotra-data   # private dataset
+Environment=BACKUP_KEEP=3
+Environment=TZ=Asia/Kolkata
+Environment=HF_HOME=/srv/algotra/.cache/huggingface
+EnvironmentFile=/srv/algotra/backup.env
+ExecStart=/srv/algotra/backup-venv/bin/python /srv/algotra/app/deploy/backup/hf_backup.py backup
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/algotra
+UMask=0077

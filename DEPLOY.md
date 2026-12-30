@@ -1,5 +1,8 @@
 # Deploying Algotra to the internet
 
+> **The live instance runs on an Azure VM behind Tailscale. See [deploy/azure/README.md](deploy/azure/README.md).**
+> The options below are the general guide. [deploy/ANDROID.md](deploy/ANDROID.md) covers a spare-phone host.
+
 Vercel can host the **frontend only**. The backend needs four things Vercel's
 serverless functions don't provide:
 - an always-on process

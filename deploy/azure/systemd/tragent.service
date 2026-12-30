@@ -1,0 +1,20 @@
+# Installed at /etc/systemd/system/tragent.service on the live server.
+[Unit]
+Description=Tragent API
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=algotra
+WorkingDirectory=/srv/algotra/tragent
+Environment=DATABASE_URL=sqlite:////srv/algotra/data/tragent.db
+ExecStart=/srv/algotra/tragent/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8100
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/algotra
+UMask=0077
+Restart=on-failure
+RestartSec=10
+[Install]
+WantedBy=multi-user.target

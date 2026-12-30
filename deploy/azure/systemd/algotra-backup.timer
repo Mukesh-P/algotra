@@ -1,0 +1,9 @@
+# Installed at /etc/systemd/system/algotra-backup.timer on the live server.
+[Unit]
+Description=Run the Algotra backup every night at 02:30 IST
+[Timer]
+OnCalendar=*-*-* 02:30:00 Asia/Kolkata
+Persistent=true
+RandomizedDelaySec=5min
+[Install]
+WantedBy=timers.target
