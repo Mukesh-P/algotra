@@ -1,7 +1,11 @@
-"""Account rescue from the machine itself (works even when you can't sign in).
+"""Account admin from the machine itself (works even when you can't sign in).
+
+Only someone with a shell on the server can run this — there is deliberately
+no way to create accounts from the website.
 
     cd backend
     .venv/bin/python scripts/auth_admin.py list
+    .venv/bin/python scripts/auth_admin.py add-user <username>         # sets up 2FA at first sign-in
     .venv/bin/python scripts/auth_admin.py reset-password <username>
     .venv/bin/python scripts/auth_admin.py reset-2fa <username>      # re-enrol at next sign-in
     .venv/bin/python scripts/auth_admin.py unlock <username>
@@ -50,6 +54,22 @@ def main(argv: list[str]) -> None:
             return
         if not args:
             sys.exit(f"Usage: auth_admin.py {cmd} <username>")
+        if cmd == "add-user":
+            if auth.user_count(db) == 0:
+                sys.exit("No accounts yet — create the first one on the website with the setup code.")
+            if auth.get_user(db, args[0]):
+                sys.exit(f"{args[0]!r} already exists.")
+            print("Note: every account sees and controls the SAME data (paper trades, holdings, watchlist).")
+            pw = getpass.getpass(f"Password for {args[0]} (10+ characters): ")
+            if pw != getpass.getpass("Repeat: "):
+                sys.exit("Passwords differ.")
+            try:
+                u = auth.create_user(db, args[0], pw)
+            except auth.AuthError as e:
+                sys.exit(str(e))
+            print(f"Created {u.username!r}. At first sign-in they must set up an authenticator app (2FA) "
+                  "before anything unlocks.")
+            return
         u = _user(db, args[0])
         if cmd == "reset-password":
             pw = getpass.getpass("New password: ")
